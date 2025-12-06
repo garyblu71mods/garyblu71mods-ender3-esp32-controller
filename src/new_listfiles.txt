@@ -1,0 +1,35 @@
+void handleListFiles(){
+  String json = "{\"files\":[";
+  bool firstFile = true;
+  
+  // Open /gcode directory
+  File root = LittleFS.open("/gcode");
+  if(!root || !root.isDirectory()){
+    json += "]}";
+    server.send(200, "application/json", json);
+    return;
+  }
+  
+  // List all files in directory
+  File file = root.openNextFile();
+  while(file){
+    if(!file.isDirectory()){
+      String filename = String(file.name());
+      // Remove /gcode/ prefix if present
+      if(filename.startsWith("/gcode/")){
+        filename = filename.substring(7);
+      }
+      
+      if(!firstFile) json += ",";
+      json += "{";
+      json += "\"name\":\"" + filename + "\",";
+      json += "\"size\":" + String(file.size());
+      json += "}";
+      firstFile = false;
+    }
+    file = root.openNextFile();
+  }
+  
+  json += "]}";
+  server.send(200, "application/json", json);
+}

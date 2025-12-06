@@ -1,0 +1,71 @@
+// New endpoint: Download file from LittleFS
+void handleDownloadFile(){
+  if(!server.hasArg("file")){
+    server.send(400, "text/plain", "Missing file parameter");
+    return;
+  }
+  
+  String filename = server.arg("file");
+  String filepath = "/gcode/" + filename;
+  
+  if(!LittleFS.exists(filepath)){
+    server.send(404, "text/plain", "File not found: " + filename);
+    addToLog("[ERROR] Download failed - file not found: " + filename);
+    return;
+  }
+  
+  File file = LittleFS.open(filepath, "r");
+  if(!file){
+    server.send(500, "text/plain", "Failed to open file");
+    return;
+  }
+  
+  server.sendHeader("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+  server.streamFile(file, "application/octet-stream");
+  file.close();
+  
+  addToLog("[DOWNLOAD] File: " + filename + " (" + String(file.size()) + " bytes)");
+}
+
+// New endpoint: Delete file from LittleFS
+void handleDeleteFile(){
+  if(!server.hasArg("file")){
+    server.send(400, "text/plain", "Missing file parameter");
+    return;
+  }
+  
+  String filename = server.arg("file");
+  String filepath = "/gcode/" + filename;
+  
+  if(!LittleFS.exists(filepath)){
+    server.send(404, "text/plain", "File not found");
+    return;
+  }
+  
+  if(LittleFS.remove(filepath)){
+    server.send(200, "text/plain", "File deleted: " + filename);
+    addToLog("[DELETE] File removed: " + filename);
+  } else {
+    server.send(500, "text/plain", "Failed to delete file");
+    addToLog("[ERROR] Failed to delete: " + filename);
+  }
+}
+
+// New endpoint: Get storage info
+void handleStorageInfo(){
+  size_t totalBytes = LittleFS.totalBytes();
+  size_t usedBytes = LittleFS.usedBytes();
+  size_t freeBytes = totalBytes - usedBytes;
+  
+  String json = "{";
+  json += "\"total\":" + String(totalBytes) + ",";
+  json += "\"used\":" + String(usedBytes) + ",";
+  json += "\"free\":" + String(freeBytes) + ",";
+  json += "\"totalKB\":" + String(totalBytes/1024) + ",";
+  json += "\"usedKB\":" + String(usedBytes/1024) + ",";
+  json += "\"freeKB\":" + String(freeBytes/1024);
+  json += "}";
+  
+  server.send(200, "application/json", json);
+}
+

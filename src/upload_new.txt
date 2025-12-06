@@ -1,0 +1,61 @@
+// Global variable for file upload
+File uploadFile;
+
+void handleUploadGcode(){
+  HTTPUpload& upload = server.upload();
+  
+  if(upload.status == UPLOAD_FILE_START){
+    uploadingGcode = true;
+    uploadedFileName = upload.filename;
+    
+    // Sanitize filename - remove path separators
+    uploadedFileName.replace("/", "_");
+    uploadedFileName.replace("\\", "_");
+    
+    String filepath = "/gcode/" + uploadedFileName;
+    addToLog("[UPLOAD] Starting: " + uploadedFileName);
+    
+    // Create /gcode directory if it doesn't exist
+    if(!LittleFS.exists("/gcode")){
+      LittleFS.mkdir("/gcode");
+      addToLog("[INFO] Created /gcode directory");
+    }
+    
+    // Open file for writing
+    uploadFile = LittleFS.open(filepath, "w");
+    if(!uploadFile){
+      addToLog("[ERROR] Failed to create file: " + filepath);
+      uploadingGcode = false;
+      return;
+    }
+    addToLog("[INFO] File opened for writing");
+  }
+  else if(upload.status == UPLOAD_FILE_WRITE){
+    // Write data to file
+    if(uploadFile){
+      size_t written = uploadFile.write(upload.buf, upload.currentSize);
+      if(written != upload.currentSize){
+        addToLog("[ERROR] Write failed: " + String(written) + "/" + String(upload.currentSize) + " bytes");
+      }
+    }
+  }
+  else if(upload.status == UPLOAD_FILE_END){
+    if(uploadFile){
+      uploadFile.close();
+      addToLog("[SUCCESS] File saved: " + uploadedFileName + " (" + String(upload.totalSize) + " bytes)");
+      
+      // Show storage info
+      size_t totalBytes = LittleFS.totalBytes();
+      size_t usedBytes = LittleFS.usedBytes();
+      addToLog("[INFO] Storage: " + String(usedBytes/1024) + " KB / " + String(totalBytes/1024) + " KB used");
+    }
+    uploadingGcode = false;
+  }
+  else if(upload.status == UPLOAD_FILE_ABORTED){
+    if(uploadFile){
+      uploadFile.close();
+    }
+    addToLog("[ERROR] Upload aborted");
+    uploadingGcode = false;
+  }
+}

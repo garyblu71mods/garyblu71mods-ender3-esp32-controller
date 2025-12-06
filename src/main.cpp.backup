@@ -1,0 +1,754 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ESPmDNS.h>
+#include <WiFiUdp.h>
+#include <ArduinoOTA.h>
+#include <WebServer.h>
+#include <Update.h>
+#include <LittleFS.h>
+// WiFi credentials
+const char* ssid = "VM1964728";
+const char* password = "s9yqBtqrxm8b";
+
+// OTA settings
+const char* otaHostname = "esp32-c3-ota";
+const char* otaPassword = "admin";
+
+// UART pins for Ender3 communication (ESP32-C3 to ATmega1284P)
+#define UART_TX_PIN 21  // ESP32 TX -> Ender3 RX
+#define UART_RX_PIN 20  // ESP32 RX -> Ender3 TX
+#define UART_BAUD 115200
+
+// Web server on port 80
+WebServer server(80);
+
+// G-code file upload buffer
+String uploadedFileName = "";
+bool uploadingGcode = false;
+String lineBuffer = ""; // Bufor dla parsowania linii podczas uploadu
+
+// Log buffer dla debugowania (ostatnie 50 linii)
+String debugLog = "";
+int debugLogLines = 0;
+const int MAX_LOG_LINES = 50;
+
+void addToLog(String msg) {
+  debugLog += msg + "\n";
+  debugLogLines++;
+  
+  // Ogranicz do ostatnich 50 linii
+  if(debugLogLines > MAX_LOG_LINES) {
+    int firstNewline = debugLog.indexOf('\n');
+    if(firstNewline > 0) {
+      debugLog = debugLog.substring(firstNewline + 1);
+      debugLogLines--;
+    }
+  }
+}
+
+// HTML page
+const char* mainPage = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ender3 Web Controller</title>
+  <style>
+    body {font-family:Arial;text-align:center;margin:20px;background:#1a1a1a;color:white;}
+    .container{max-width:800px;margin:0 auto;padding:20px;background:#2a2a2a;border-radius:10px;}
+    h1{color:#4CAF50;}
+    h2{color:#888;margin-top:30px;}
+    .info{background:#333;padding:15px;border-radius:5px;margin:20px 0;text-align:left;}
+    .upload-section{margin:20px 0;padding:20px;background:#333;border-radius:5px;}
+    .gcode-section{margin:20px 0;padding:20px;background:#333;border-radius:5px;}
+    input[type="file"]{margin:10px 0;padding:10px;background:#444;color:white;border:none;border-radius:5px;width:100%;}
+    input[type="text"]{margin:10px 0;padding:10px;background:#444;color:white;border:1px solid #555;border-radius:5px;width:80%;font-family:monospace;}
+    button{background-color:#4CAF50;border:none;color:white;padding:15px 32px;font-size:16px;margin:10px;cursor:pointer;border-radius:5px;min-width:200px;}
+    button:hover{background-color:#45a049;}
+    button:disabled{background-color:#666;cursor:not-allowed;}
+    .btn-danger{background-color:#f44336;}
+    .btn-danger:hover{background-color:#da190b;}
+    .btn-blue{background-color:#2196F3;}
+    .btn-blue:hover{background-color:#0b7dda;}
+    .progress{width:100%;height:30px;background:#444;border-radius:5px;margin:10px 0;overflow:hidden;display:none;}
+    .progress-bar{height:100%;background:#4CAF50;width:0%;transition:width 0.3s;text-align:center;line-height:30px;color:white;}
+    .status{margin:10px 0;padding:10px;border-radius:5px;display:none;}
+    .status.success{background:#4CAF50;display:block;}
+    .status.error{background:#f44336;display:block;}
+    .status.info{background:#2196F3;display:block;}
+    .console{background:#000;color:#0f0;font-family:monospace;padding:15px;border-radius:5px;text-align:left;height:200px;overflow-y:auto;margin:10px 0;font-size:12px;}
+    .file-list{text-align:left;max-height:300px;overflow-y:auto;}
+    .file-item{padding:10px;margin:5px 0;background:#444;border-radius:5px;display:flex;justify-content:space-between;align-items:center;}
+    .file-item:hover{background:#555;}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>🖨️ Ender3 Web Controller</h1>
+    
+    <div class="info">
+      <b>Device Information:</b><br>
+      ESP32-C3: <span id="hostname">--</span><br>
+      IP: <span id="ip">--</span><br>
+      Uptime: <span id="uptime">--</span><br>
+      Status: <span id="printerstatus">Ready</span>
+    </div>
+    
+    <h2>📁 Upload G-code to SD Card</h2>
+    <div class="upload-section">
+      <form id="uploadForm">
+        <input type="file" id="gcodeFile" accept=".gcode,.g,.gco" required><br>
+        <button type="submit" id="uploadBtn">Upload to SD Card</button>
+      </form>
+      
+      <div class="progress" id="progressContainer">
+        <div class="progress-bar" id="progressBar">0%</div>
+      </div>
+      
+      <div class="status" id="status"></div>
+    </div>
+    
+    <h2>SD Card Files</h2>
+    <div class="gcode-section">
+      <button class="btn-blue" onclick="listFiles()">Refresh File List</button>
+      <div class="file-list" id="fileList">
+        <div style="color:#888;">Click "Refresh" to load files</div>
+      </div>
+    </div>
+    
+    <h2>Manual Control</h2>
+    <div class="gcode-section">
+      <input type="text" id="gcodeCommand" placeholder="G-code command (e.g., M105)">
+      <button class="btn-blue" onclick="sendCommand()">Send</button><br>
+      <button onclick="sendGcode('M105')">Temperature</button>
+      <button onclick="sendGcode('M20')">List Files</button>
+      <button class="btn-danger" onclick="sendGcode('M524')">Abort Print</button>
+      
+      <div class="console" id="console">
+        <div style="color:#888;">Console output...</div>
+      </div>
+    </div>
+    
+    <h2>System</h2>
+    <div class="upload-section">
+      <button class="btn-blue" onclick="viewLogs()">View Debug Logs</button>
+      <button class="btn-blue" onclick="testUART()">Test UART Connection</button>
+      <button class="btn-blue" onclick="reinitUART()">Re-init UART</button>
+      <button class="btn-danger" onclick="restartESP()">Restart ESP32</button>
+    </div>
+  </div>
+  
+  <script>
+    function viewLogs(){
+      fetch('/get-logs').then(r=>r.text()).then(logs=>{
+        const consoleDiv=document.getElementById('console');
+        consoleDiv.innerHTML='<pre style="color:#0f0;text-align:left;white-space:pre-wrap;">'+logs+'</pre>';
+      });
+    }
+    
+    function testUART(){
+      addConsole('Testing UART connection...');
+      fetch('/test-uart').then(r=>r.text()).then(result=>{
+        addConsole(result);
+      });
+    }
+    
+    function reinitUART(){
+      addConsole('Re-initializing UART...');
+      fetch('/reinit-uart').then(r=>r.text()).then(result=>{
+        addConsole(result);
+      });
+    }
+    
+    function updateInfo(){
+      fetch('/status').then(r=>r.json()).then(data=>{
+        document.getElementById('hostname').innerText=data.hostname;
+        document.getElementById('ip').innerText=data.ip;
+        document.getElementById('uptime').innerText=data.uptime;
+        document.getElementById('printerstatus').innerText=data.printerStatus;
+      }).catch(()=>{});
+    }
+    
+    document.getElementById('uploadForm').addEventListener('submit',function(e){
+      e.preventDefault();
+      const fileInput=document.getElementById('gcodeFile');
+      const file=fileInput.files[0];
+      if(!file){showStatus('Select a file','error');return;}
+      
+      const formData=new FormData();
+      formData.append('gcode',file);
+      
+      const uploadBtn=document.getElementById('uploadBtn');
+      const progressContainer=document.getElementById('progressContainer');
+      const progressBar=document.getElementById('progressBar');
+      
+      uploadBtn.disabled=true;
+      progressContainer.style.display='block';
+      hideStatus();
+      
+      const xhr=new XMLHttpRequest();
+      xhr.upload.addEventListener('progress',function(e){
+        if(e.lengthComputable){
+          const percent=Math.round((e.loaded/e.total)*100);
+          progressBar.style.width=percent+'%';
+          progressBar.innerText=percent+'%';
+        }
+      });
+      
+      xhr.addEventListener('load',function(){
+        if(xhr.status===200){
+          progressBar.style.width='100%';
+          progressBar.innerText='100%';
+          showStatus('✓ Uploaded to SD!','success');
+          uploadBtn.disabled=false;
+          fileInput.value='';
+          setTimeout(()=>{
+            progressContainer.style.display='none';
+            progressBar.style.width='0%';
+            listFiles();
+          },2000);
+        }else{
+          showStatus('Upload failed: '+xhr.responseText,'error');
+          uploadBtn.disabled=false;
+        }
+      });
+      
+      xhr.addEventListener('error',function(){
+        showStatus('Network error','error');
+        uploadBtn.disabled=false;
+      });
+      
+      xhr.open('POST','/upload-gcode',true);
+      xhr.send(formData);
+    });
+    
+    function sendCommand(){
+      const cmd=document.getElementById('gcodeCommand').value;
+      if(cmd.trim()){
+        sendGcode(cmd);
+        document.getElementById('gcodeCommand').value='';
+      }
+    }
+    
+    function sendGcode(command){
+      fetch('/send-gcode?cmd='+encodeURIComponent(command))
+        .then(r=>r.text())
+        .then(response=>{
+          addConsoleLog('> '+command);
+          addConsoleLog(response);
+        })
+        .catch(err=>{addConsoleLog('Error: '+err);});
+    }
+    
+    function listFiles(){
+      showStatus('Loading...','info');
+      fetch('/list-files')
+        .then(r=>r.json())
+        .then(data=>{
+          const fileList=document.getElementById('fileList');
+          if(data.files&&data.files.length>0){
+            fileList.innerHTML='';
+            data.files.forEach(file=>{
+              const div=document.createElement('div');
+              div.className='file-item';
+              div.innerHTML='<span>📄 '+file+'</span><button class="btn-blue" onclick="printFile(\''+file+'\')">🖨️ Print</button>';
+              fileList.appendChild(div);
+            });
+            hideStatus();
+          }else{
+            fileList.innerHTML='<div style="color:#888;">No files</div>';
+            showStatus('No files found','info');
+          }
+        })
+        .catch(err=>{showStatus('Failed: '+err,'error');});
+    }
+    
+    function printFile(filename){
+      if(confirm('Start printing: '+filename+'?')){
+        fetch('/print-file?file='+encodeURIComponent(filename))
+          .then(r=>r.text())
+          .then(response=>{
+            showStatus('✓ Print started: '+filename,'success');
+            addConsoleLog('Print started: '+filename);
+            addConsoleLog(response);
+          })
+          .catch(err=>{showStatus('Failed: '+err,'error');});
+      }
+    }
+    
+    function addConsoleLog(message){
+      const console=document.getElementById('console');
+      const line=document.createElement('div');
+      line.textContent=new Date().toLocaleTimeString()+' '+message;
+      console.appendChild(line);
+      console.scrollTop=console.scrollHeight;
+    }
+    
+    function showStatus(message,type){
+      const status=document.getElementById('status');
+      status.innerText=message;
+      status.className='status '+type;
+    }
+    
+    function hideStatus(){
+      document.getElementById('status').style.display='none';
+    }
+    
+    function restartESP(){
+      if(confirm('Restart ESP32?')){
+        fetch('/restart').then(()=>{
+          showStatus('Restarting...','success');
+          setTimeout(()=>{window.location.reload();},5000);
+        });
+      }
+    }
+    
+    document.getElementById('gcodeCommand').addEventListener('keypress',function(e){
+      if(e.key==='Enter')sendCommand();
+    });
+    
+    updateInfo();
+    setInterval(updateInfo,5000);
+  </script>
+</body>
+</html>
+)rawliteral";
+
+String sendToPrinter(String command){
+  String logMsg = ">> " + command;
+  Serial.println(logMsg);
+  addToLog(logMsg);
+  
+  Serial1.println(command);
+  
+  unsigned long start=millis();
+  String response="";
+  bool gotOk = false;
+  
+  while(millis()-start<3000 && !gotOk){
+    if(Serial1.available()){
+      char c=Serial1.read();
+      response+=c;
+      Serial.write(c); // Echo do Serial monitora
+      
+      // Sprawdź czy mamy "ok" na końcu linii
+      if(response.endsWith("ok\n") || response.endsWith("ok\r\n")){
+        gotOk = true;
+        break;
+      }
+      
+      // Jeśli mamy "error" to też kończymy
+      if(response.endsWith("error\n") || response.endsWith("error\r\n")){
+        gotOk = true;
+        break;
+      }
+    }
+    delay(10);
+  }
+  
+  String respLog = "<< " + (response.length()>0 ? response : "No response");
+  Serial.println(respLog);
+  addToLog(respLog);
+  
+  return response.length()>0?response:"No response";
+}
+
+void handleRoot(){
+  server.send(200,"text/html",mainPage);
+}
+
+void handleStatus(){
+  String json="{";
+  json+="\"hostname\":\""+String(otaHostname)+"\",";
+  json+="\"ip\":\""+WiFi.localIP().toString()+"\",";
+  json+="\"uptime\":\""+String(millis()/1000)+"s\",";
+  json+="\"printerStatus\":\"Ready\"";
+  json+="}";
+  server.send(200,"application/json",json);
+}
+
+void handleUploadGcode(){
+  HTTPUpload& upload=server.upload();
+  if(upload.status==UPLOAD_FILE_START){
+    uploadingGcode=true;
+    uploadedFileName=upload.filename;
+    lineBuffer = ""; // Wyczyść bufor na początku
+    
+    // Skróć nazwę do 8 znaków (bez rozszerzenia) - Marlin wymaga 8.3 format
+    if(uploadedFileName.length() > 12) { // "xxxxx.gcode" = 11 znaków
+      String baseName = uploadedFileName.substring(0, uploadedFileName.lastIndexOf('.'));
+      String ext = uploadedFileName.substring(uploadedFileName.lastIndexOf('.'));
+      if(baseName.length() > 8) baseName = baseName.substring(0, 8);
+      uploadedFileName = baseName + ext;
+    }
+    // Zmień .gcode na .gco (Marlin preferuje krótkie rozszerzenia)
+    uploadedFileName.replace(".gcode", ".gco");
+    uploadedFileName.replace(".GCODE", ".gco");
+    
+    addToLog("\n===== UPLOAD START: " + uploadedFileName + " =====");
+    
+    // Najpierw sprawdź czy SD jest dostępna
+    addToLog("Testing SD card with M21...");
+    String initResponse = sendToPrinter("M21");
+    
+    if(initResponse.indexOf("ok") == -1) {
+      addToLog("WARNING: M21 didn't return ok - SD may not be ready");
+    }
+    
+    delay(500);
+    
+    // Wyślij M28 i poczekaj na potwierdzenie
+    addToLog("Sending M28 command...");
+    String response = sendToPrinter("M28 "+uploadedFileName);
+    
+    if(response.indexOf("ok") >= 0) {
+      addToLog("SUCCESS: M28 accepted, printer ready for file data");
+    } else if(response.indexOf("Writing") >= 0 || response.indexOf("open") >= 0) {
+      addToLog("SUCCESS: Printer opened file for writing");
+    } else {
+      addToLog("ERROR: No 'ok' from M28 - upload may fail!");
+    }
+  }
+  else if(upload.status==UPLOAD_FILE_WRITE){
+    // W trybie M28 drukarka NIE wysyła "ok" po każdej linii
+    // Po prostu zapisuje wszystko co dostanie
+    // Wysyłamy dane bezpośrednio linia po linii
+    
+    for(size_t i=0; i<upload.currentSize; i++){
+      char c = upload.buf[i];
+      
+      if(c == '\n') {
+        // Koniec linii - wyślij do drukarki (bez czekania na odpowiedź!)
+        if(lineBuffer.length() > 0) {
+          Serial1.println(lineBuffer);
+          // Nie loguj każdej linii bo to spowalnia
+          lineBuffer = "";
+        }
+      } else if(c != '\r') {
+        lineBuffer += c;
+      }
+    }
+  }
+  else if(upload.status==UPLOAD_FILE_END){
+    // Wyślij ostatnią linię jeśli została w buforze
+    if(lineBuffer.length() > 0) {
+      Serial1.println(lineBuffer);
+      lineBuffer = "";
+    }
+    
+    delay(500); // Daj czas na zapisanie ostatnich danych
+    
+    addToLog("\nSending M29 to close file...");
+    String response = sendToPrinter("M29");
+    
+    if(response.indexOf("ok") >= 0) {
+      addToLog("SUCCESS: File closed successfully!");
+    } else {
+      addToLog("WARNING: M29 response: " + response);
+    }
+    
+    uploadingGcode=false;
+    addToLog("===== UPLOAD COMPLETE =====\n");
+    
+    // Wylistuj pliki na SD żeby sprawdzić czy plik został zapisany
+    delay(1000);
+    addToLog("Checking SD card contents with M20...");
+    sendToPrinter("M20");
+  }
+}
+
+void handleUploadGcodeDone(){
+  if(uploadingGcode){
+    server.send(500,"text/plain","Upload still in progress...");
+  }else{
+    String msg = "Upload complete: " + uploadedFileName + "\n";
+    msg += "Check Serial Monitor or web console for M28/M29 responses.\n";
+    msg += "File should appear in SD card list.";
+    server.send(200,"text/plain",msg);
+  }
+}
+
+void handleSendGcode(){
+  if(server.hasArg("cmd")){
+    String cmd=server.arg("cmd");
+    String response=sendToPrinter(cmd);
+    server.send(200,"text/plain",response);
+  }else{
+    server.send(400,"text/plain","Missing cmd");
+  }
+}
+
+void handleListFiles(){
+  String response=sendToPrinter("M20");
+  String json="{\"files\":[";
+  bool firstFile=true;
+  
+  // Parsuj linie odpowiedzi
+  int lineStart = 0;
+  while(lineStart < response.length()) {
+    int lineEnd = response.indexOf('\n', lineStart);
+    if(lineEnd == -1) lineEnd = response.length();
+    
+    String line = response.substring(lineStart, lineEnd);
+    line.trim();
+    
+    // Szukaj plików .gco lub .gcode (ignoruj linie z T:, ok, echo:, Init)
+    if((line.indexOf(".gco") > 0 || line.indexOf(".GCO") > 0) && 
+       line.indexOf("T:") == -1 && 
+       line.indexOf("ok") == -1 &&
+       line.indexOf("echo:") == -1 &&
+       line.indexOf("Init") == -1) {
+      
+      // Wyciągnij nazwę pliku (zwykle na końcu linii)
+      String filename = "";
+      int spacePos = line.lastIndexOf(' ');
+      if(spacePos > 0) {
+        filename = line.substring(spacePos + 1);
+      } else {
+        filename = line;
+      }
+      
+      filename.trim();
+      
+      if(filename.length() > 0) {
+        if(!firstFile) json += ",";
+        json += "\"" + filename + "\"";
+        firstFile = false;
+      }
+    }
+    
+    lineStart = lineEnd + 1;
+  }
+  
+  json += "]}";
+  server.send(200,"application/json",json);
+}
+
+void handlePrintFile(){
+  if(server.hasArg("file")){
+    String filename=server.arg("file");
+    String response=sendToPrinter("M23 "+filename);
+    delay(100);
+    response+=sendToPrinter("M24");
+    server.send(200,"text/plain",response);
+  }else{
+    server.send(400,"text/plain","Missing file");
+  }
+}
+
+void handleRestart(){
+  server.send(200,"text/plain","Restarting...");
+  delay(500);
+  ESP.restart();
+}
+
+void handleGetLogs(){
+  server.send(200,"text/plain",debugLog);
+}
+
+void handleReinitUART(){
+  String result = "Re-initializing UART...\n";
+  
+  // Zamknij UART
+  Serial1.end();
+  delay(500);
+  
+  // Wyczyść bufory
+  while(Serial1.available()) Serial1.read();
+  
+  // Reinicjalizuj z oryginalną prędkością
+  Serial1.begin(UART_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
+  delay(1000);
+  
+  result += "UART restarted at " + String(UART_BAUD) + " baud\n";
+  result += "Testing with M105...\n\n";
+  
+  // Test prostej komendy
+  Serial1.println("M105");
+  delay(1000);
+  
+  String response = "";
+  while(Serial1.available()){
+    response += (char)Serial1.read();
+  }
+  
+  if(response.length() > 0){
+    result += "SUCCESS! Got response:\n" + response;
+  } else {
+    result += "FAILED: Still no response\n";
+    result += "Try:\n";
+    result += "1. Reset printer power\n";
+    result += "2. Check TX/RX wires (must be crossed)\n";
+    result += "3. Check GND connection\n";
+  }
+  
+  server.send(200,"text/plain",result);
+}
+
+void handleTestUART(){
+  String result = "UART Diagnostic Test\n";
+  result += "====================\n\n";
+  result += "Config: TX=" + String(UART_TX_PIN) + ", RX=" + String(UART_RX_PIN) + "\n\n";
+  
+  // Test różnych baudrate
+  int baudrates[] = {115200, 250000, 230400, 57600, 38400, 19200, 9600};
+  
+  for(int i=0; i<7; i++){
+    int baud = baudrates[i];
+    result += "Testing " + String(baud) + " baud... ";
+    
+    Serial1.end();
+    delay(100);
+    Serial1.begin(baud, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
+    delay(500);
+    
+    // Wyczyść bufor
+    while(Serial1.available()) Serial1.read();
+    
+    // Wyślij M105 (prosty test)
+    Serial1.println("M105");
+    delay(1000);
+    
+    String response = "";
+    while(Serial1.available()){
+      response += (char)Serial1.read();
+    }
+    
+    if(response.length() > 0){
+      result += "RESPONSE! \"" + response + "\"\n";
+      break;
+    } else {
+      result += "No response\n";
+    }
+  }
+  
+  // Przywróć oryginalną prędkość
+  Serial1.end();
+  Serial1.begin(UART_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
+  
+  result += "\n====================\n";
+  result += "Check:\n";
+  result += "1. TX/RX wires connected (cross: ESP TX->Printer RX, ESP RX->Printer TX)\n";
+  result += "2. Common ground (GND) connected\n";
+  result += "3. Printer powered on\n";
+  result += "4. USB cable NOT connected to printer (conflicts with UART)\n";
+  
+  server.send(200,"text/plain",result);
+}
+
+void setup(){
+  Serial.begin(115200);
+  delay(1000);
+  
+  Serial1.begin(UART_BAUD,SERIAL_8N1,UART_RX_PIN,UART_TX_PIN);
+  Serial.println("\n=== ESP32-C3 Ender3 Web Controller ===");
+  Serial.printf("UART: TX=%d, RX=%d, Baud=%d\n", UART_TX_PIN, UART_RX_PIN, UART_BAUD);
+
+  // Initialize LittleFS filesystem
+  Serial.print("Mounting LittleFS... ");
+  if(!LittleFS.begin(true)){
+    Serial.println("FAILED!");
+    addToLog("[ERROR] LittleFS Mount Failed");
+  } else {
+    Serial.println("OK");
+    size_t totalBytes = LittleFS.totalBytes();
+    size_t usedBytes = LittleFS.usedBytes();
+    Serial.printf("Storage: %u KB used / %u KB total\n", usedBytes/1024, totalBytes/1024);
+    addToLog("[INFO] LittleFS mounted: " + String(usedBytes/1024) + "KB / " + String(totalBytes/1024) + "KB");
+  }
+  
+  Serial.print("Connecting to WiFi: ");
+  Serial.println(ssid);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid,password);
+  
+  int attempts=0;
+  while(WiFi.status()!=WL_CONNECTED&&attempts<40){
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+  
+  if(WiFi.status()!=WL_CONNECTED){
+    Serial.println("\nWiFi FAILED!");
+    delay(5000);
+    ESP.restart();
+  }
+  
+  Serial.println("\nWiFi connected!");
+  Serial.print("IP: ");
+  Serial.println(WiFi.localIP());
+  
+  if(MDNS.begin(otaHostname)){
+    Serial.println("mDNS started");
+    Serial.printf("Access: http://%s.local\n",otaHostname);
+  }
+  
+  ArduinoOTA.setHostname(otaHostname);
+  ArduinoOTA.setPassword(otaPassword);
+  ArduinoOTA.onStart([](){ Serial.println("OTA starting..."); });
+  ArduinoOTA.onEnd([](){ Serial.println("\nOTA complete!"); });
+  ArduinoOTA.onProgress([](unsigned int progress,unsigned int total){
+    Serial.printf("OTA: %u%%\r",(progress*100)/total);
+  });
+  ArduinoOTA.onError([](ota_error_t error){
+    Serial.printf("OTA Error[%u]: ",error);
+  });
+  ArduinoOTA.begin();
+  Serial.println("OTA ready");
+  
+  server.on("/",HTTP_GET,handleRoot);
+  server.on("/status",HTTP_GET,handleStatus);
+  server.on("/upload-gcode",HTTP_POST,handleUploadGcodeDone,handleUploadGcode);
+  server.on("/send-gcode",HTTP_GET,handleSendGcode);
+  server.on("/list-files",HTTP_GET,handleListFiles);
+  server.on("/print-file",HTTP_GET,handlePrintFile);
+  server.on("/get-logs",HTTP_GET,handleGetLogs);
+  server.on("/test-uart",HTTP_GET,handleTestUART);
+  server.on("/reinit-uart",HTTP_GET,handleReinitUART);
+  server.on("/restart",HTTP_GET,handleRestart);
+  
+  server.begin();
+  Serial.println("Web server started");
+  Serial.printf("URL: http://%s/\n",WiFi.localIP().toString().c_str());
+  Serial.println("================================");
+  
+  Serial.println("\n--- Testing Printer Connection ---");
+  Serial.println("Waiting for printer to be ready...");
+  delay(5000); // Dłuższe opóźnienie - drukarka może bootować
+  
+  // Test 1: Firmware info
+  Serial.println("Test 1: M115 (Get firmware info)");
+  String m115 = sendToPrinter("M115");
+  
+  // Test 2: Temperature
+  Serial.println("\nTest 2: M105 (Get temperature)");
+  String m105 = sendToPrinter("M105");
+  
+  // Test 3: SD Card init
+  Serial.println("\nTest 3: M21 (Init SD card)");
+  String m21 = sendToPrinter("M21");
+  
+  // Test 4: List SD files
+  Serial.println("\nTest 4: M20 (List SD files)");
+  String m20 = sendToPrinter("M20");
+  
+  Serial.println("-----------------------------------\n");
+}
+
+void loop(){
+  ArduinoOTA.handle();
+  server.handleClient();
+  
+  if(Serial1.available()){
+    String data=Serial1.readStringUntil('\n');
+    if(data.length()>0){
+      Serial.println("Printer: "+data);
+    }
+  }
+  
+  delay(10);
+}
+
+
+
